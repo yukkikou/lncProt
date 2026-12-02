@@ -3,7 +3,7 @@
 Cardoso-Moreira 2019 (7 species, Expression Atlas).
 
 Human series (E-MTAB-6814): expression breadth / organ breadth / stage
-breadth / tau by birth class, and association with transcript age.
+breadth / tau by birth class, and association with annotation evidence.
 Cross-species: for one-to-one symbol orthologs, conservation of expression
 breadth between human and mouse/rat/macaque/rabbit/chicken/opossum, by class.
 Outputs -> results/developmental/*.tsv + step summary.
@@ -148,23 +148,9 @@ def main():
         T.to_csv(safe_write_path(os.path.join(
             OUT, "human_class_tests.tsv")), sep="\t", index=False)
 
-        # age association
-        age = pd.read_csv(os.path.join(RES, "comparative",
-                                       "E_transcript_age.tsv"), sep="\t",
-                          index_col=0)[["age_level"]]
-        age.index = age.index.str.split(".").str[0]
-        age = age[~age.index.duplicated()]
-        hh = h.set_index("base").join(age, how="left")
-        arows = []
-        for feat in ["breadth_frac", "organ_breadth", "stage_breadth", "tau"]:
-            ok = hh[["age_level", feat]].dropna()
-            if len(ok) > 100:
-                r, p = spearmanr(ok.age_level, ok[feat])
-                arows.append(dict(feature=feat, n=len(ok), rho=float(r),
-                                  pval=float(p)))
-        A = pd.DataFrame(arows)
-        A.to_csv(safe_write_path(os.path.join(OUT, "age_vs_breadth.tsv")),
-                 sep="\t", index=False)
+        # Descriptive annotation evidence association, not transcript birth age.
+        from age_downstream_revision import breadth_evidence
+        A = breadth_evidence(h)
 
         # ---- cross-species breadth conservation ----------------------
         hs = summaries["human"].copy()
@@ -210,7 +196,7 @@ def main():
         st.summary_md("results/developmental/step_summaries/38_dev.md",
                       "38 developmental expression (7 species)",
                       "## Human class vs PCG\n\n" + df_to_md(T, ".3f")
-                      + "\n\n## Age vs developmental breadth\n\n"
+                      + "\n\n## Annotation evidence vs developmental breadth\n\n"
                       + df_to_md(A, ".3f")
                       + "\n\n## Cross-species breadth conservation\n\n"
                       + df_to_md(X, ".3f", max_rows=60))
@@ -219,4 +205,8 @@ def main():
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(os.path.join(OUT, "step_summaries"), exist_ok=True)
-    main()
+    if "--evidence-only" in sys.argv:
+        from age_downstream_revision import breadth_evidence
+        breadth_evidence()
+    else:
+        main()

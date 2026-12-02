@@ -11,6 +11,7 @@ Outputs (data/tissue_disease/):
   crosswalk_tcga.tsv    volume2 raw-file UUID -> barcode -> cancer -> stage
 """
 import gzip
+import json
 import os
 import sys
 
@@ -20,8 +21,16 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pylib.progress import step, safe_write_path, df_to_md, WORKDIR
 
-TD = os.path.join(WORKDIR, "data", "tissue_disease")
+SOURCE = os.path.join(WORKDIR, "data", "tissue_disease")
+REVISION_ROOT = os.environ.get('LNCPROT_EXPRESSION_RESULTS')
+TD = os.path.join(REVISION_ROOT, 'data') if REVISION_ROOT else SOURCE
 RES = os.path.join(WORKDIR, "results")
+if REVISION_ROOT:
+    import pylib.progress as _progress
+    _progress.LOGS = os.path.join(REVISION_ROOT, 'logs')
+    _progress.LEDGER = os.path.join(_progress.LOGS, 'PROGRESS.md')
+    _progress.FAILDIR = os.path.join(_progress.LOGS, 'failures')
+    _progress.RESULTS = REVISION_ROOT
 
 
 def barcode_type(s):
@@ -45,7 +54,7 @@ def main():
 
         # ---- read matrix
         row_names, chunks, buf = [], [], []
-        with gzip.open(os.path.join(TD, "toil_tpm.gz"), "rt") as fh:
+        with gzip.open(os.path.join(SOURCE, "toil_tpm.gz"), "rt") as fh:
             header = fh.readline().rstrip("\n").split("\t")
             for line in fh:
                 f = line.rstrip("\n").split("\t")
@@ -58,24 +67,43 @@ def main():
                     buf = []
         if buf:
             chunks.append(np.array(buf, dtype=np.float32))
-        M = np.log2(np.vstack(chunks) + 1)
+        # Xena source is ALREADY log2(TPM+0.001). Decode each sample before
+        # converting to the intended log2(TPM+1) cache. Four-decimal source
+        # rounding at TPM=0 can yield tiny negative decoded values; clip only
+        # those recovered negatives, not negative source log-expression values.
+        M = np.vstack(chunks)
+        del chunks, buf
+        assert np.isfinite(M).all(), "nonfinite source expression"
+        source_min, source_max = float(M.min()), float(M.max())
+        np.exp2(M, out=M)
+        M -= np.float32(0.001)
+        n_clipped = int((M < 0).sum())
+        np.maximum(M, 0, out=M)
+        M += 1
+        np.log2(M, out=M)
+        assert np.isfinite(M).all() and M.min() >= 0
         samples = header[1:]
         st.note(f"matrix: {M.shape[0]} class-genes x {len(samples)} samples")
 
         # ---- sample annotation
         samp = pd.DataFrame({"sample": samples})
+        # Preserve the existing sample metadata contract. Non-GTEx source
+        # columns include TARGET/other samples, labelled TCGA historically;
+        # barcode_type marks them 'other', so they never enter TCGA contrasts.
         samp["cohort"] = np.where(samp["sample"].str.upper().str.startswith("GTEX"),
                                   "GTEx", "TCGA")
-        satt = pd.read_csv(os.path.join(TD, "gtex_sample_attributes.txt"),
+        satt = pd.read_csv(os.path.join(SOURCE, "gtex_sample_attributes.txt"),
                            sep="\t", skiprows=10, low_memory=False)
         smtsd = [c for c in satt.columns if c.upper().endswith("SMTSD")][0]
         sm = satt[["SAMPID", smtsd]].dropna()
         sm.columns = ["sample", "tissue"]
-        samp = samp.merge(sm, on="sample", how="left")
+        assert sm['sample'].is_unique
+        samp = samp.merge(sm, on="sample", how="left", validate="one_to_one", sort=False)
+        assert samp['sample'].tolist() == samples, "sample order changed"
         samp["condition"] = samp["sample"].map(barcode_type)
         samp.loc[samp.cohort == "GTEx", "condition"] = "normal_tissue"
 
-        ss = pd.read_csv(os.path.join(TD, "gdc_sample_sheet.2024-07-09.tsv"),
+        ss = pd.read_csv(os.path.join(SOURCE, "gdc_sample_sheet.2024-07-09.tsv"),
                          sep="\t")
         ss["sample15"] = ss["Sample ID"].str[:15]
         proj = ss[["sample15", "Project ID"]].drop_duplicates("sample15")
@@ -83,7 +111,7 @@ def main():
             proj.set_index("sample15")["Project ID"]).values
 
         # ---- CROSSWALK: volume2 raw BAM uuid -> barcode -> cancer -> stage
-        stage = pd.read_csv(os.path.join(TD, "stage_anno.txt"), sep="\t")
+        stage = pd.read_csv(os.path.join(SOURCE, "stage_anno.txt"), sep="\t")
         stage.columns = ["file_name", "sample_type", "project", "stage"]
         stage["file_id"] = stage["file_name"].str.replace(
             r"\.bam.*$", "", regex=True)
@@ -100,9 +128,10 @@ def main():
 
         # ---- genes table
         mbi = meta.set_index("base_id")
-        base2full = mbi.index.map(lambda b: meta.loc[meta.base_id == b].index[0])
+        assert mbi.index.is_unique and len(set(row_names)) == len(row_names)
+        full_ids = pd.Series(meta.index.to_numpy(), index=meta.base_id)
         genes = pd.DataFrame(index=row_names)
-        genes["gene_id"] = [meta.index[meta.base_id == b][0] for b in row_names]
+        genes["gene_id"] = full_ids.reindex(row_names).to_numpy()
         genes["symbol"] = mbi["gene_name"].reindex(row_names).values
         genes["cls"] = mbi["cls"].reindex(row_names).values
         te = pd.read_csv(os.path.join(RES, "te_promoter_stats.tsv"), sep="\t",
@@ -149,7 +178,21 @@ def main():
         ac = pd.DataFrame(acct)
         ac.to_csv(safe_write_path(os.path.join(TD, "sample_counts.tsv")),
                   sep="\t", index=False)
-        st.summary_md("results/tissue_disease/step_summaries/13b_sample_counts.md",
+        audit = dict(revision='v46', source='toil_tpm.gz',
+                     source_scale='log2(TPM+0.001)', cache_scale='log2(TPM+1)',
+                     decode='log2(1+max(2**source-0.001,0))',
+                     source_min=source_min, source_max=source_max,
+                     n_rounding_negatives_clipped=n_clipped,
+                     shape=list(M.shape), cache_dtype=str(M.dtype),
+                     n_nonfinite=int((~np.isfinite(M)).sum()),
+                     n_TCGA_unassigned_project=int(((samp.cohort=='TCGA') & samp.cancer.isna()).sum()),
+                     cohort_samples=samp.groupby('cohort').size().to_dict(),
+                     slurm_job_id=os.environ.get('SLURM_JOB_ID'))
+        with open(safe_write_path(os.path.join(TD, 'expression_transform_v46.json')), 'w') as fh:
+            json.dump(audit, fh, indent=2)
+        st.note(f"corrected cache scale=log2(TPM+1); clipped source rounding={n_clipped}")
+        st.summary_md(os.path.join(REVISION_ROOT, 'step_summaries', '13b_sample_counts.md')
+                      if REVISION_ROOT else "results/tissue_disease/step_summaries/13b_sample_counts.md",
                       "13b sample accounting",
                       "## Samples used per dataset/tissue/cancer\n\n"
                       + df_to_md(ac, ".0f", max_rows=80))

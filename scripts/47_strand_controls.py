@@ -2,7 +2,7 @@
 """47_strand_controls.py — strict strand-parity controls by lncRNA source.
 
 Modes:
-  S sources   — plus/minus balance by class, LTR status, age, activity,
+  S sources   — plus/minus balance by class, LTR status, annotation evidence, activity,
                 with PCG reference, Wilson CI and per-chromosome tests.
   T te        — TSS-donating TE orientation by order/family/class, with a
                 chromosome-matched gene-strand permutation null and logistic
@@ -22,6 +22,7 @@ from statsmodels.formula.api import logit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pylib.progress import step, safe_write_path, df_to_md, WORKDIR
+from pylib.age_evidence import EVIDENCE_CLASSES
 
 RES = os.path.join(WORKDIR, "results")
 OUT = os.path.join(RES, "strand_controls")
@@ -71,7 +72,7 @@ def main():
                       index_col=0, low_memory=False)[["active"]]
     age = pd.read_csv(os.path.join(RES, "comparative",
                                    "E_transcript_age.tsv"), sep="\t",
-                      index_col=0)[["age_class"]]
+                      index_col=0, low_memory=False)[["evidence_class"]]
     m = meta[["chrom", "strand", "cls", "group"]].join(te).join(act) \
         .join(age)
 
@@ -93,9 +94,9 @@ def main():
                        ("lnc_active", (m.group == "lnc") & (m.active == 1)),
                        ("lnc_inactive",
                         (m.group == "lnc") & (m.active == 0))]
-            for a in ["human_specific", "primate", "mammalian", "eutherian"]:
-                groups.append(("age_" + a, (m.group == "lnc") &
-                               (m.age_class == a)))
+            for a in EVIDENCE_CLASSES:
+                groups.append(("evidence_" + a, (m.group == "lnc") &
+                               (m.evidence_class == a)))
             pcg = m[m.group == "pcg"]
             ppos = int((pcg.strand == "+").sum())
             pneg = int((pcg.strand == "-").sum())
@@ -303,4 +304,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--evidence-only" in sys.argv:
+        from age_downstream_revision import strand_evidence
+        strand_evidence()
+    else:
+        main()

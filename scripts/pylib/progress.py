@@ -2,7 +2,7 @@
 """Progress ledger, write-guard, failure recording, and step context manager.
 
 Every pipeline script uses:
-    from pylib.progress import step, safe_open, safe_write_path
+    from pylib.progress import step, safe_write_path
     with step("04_classify_loci", "genes=63086 classes=5") as st:
         ... st.note("divergent=1234") ...
 LEDGER: $LOGS/PROGRESS.md (appended; markdown table)
@@ -15,7 +15,10 @@ import traceback
 import datetime
 from contextlib import contextmanager
 
-WORKDIR = "/media/share/workdir/1610305236/lncProt"
+# Match config.sh's exported project root; direct invocation defaults to this repo.
+WORKDIR = os.path.realpath(os.environ.get(
+    "LNCPROT_DIR", os.environ.get(
+        "WORKDIR", os.path.join(os.path.dirname(__file__), "..", ".."))))
 LOGS = os.path.join(WORKDIR, "logs")
 RESULTS = os.path.join(WORKDIR, "results")
 LEDGER = os.path.join(LOGS, "PROGRESS.md")
@@ -31,7 +34,7 @@ def _now():
 def safe_write_path(path):
     """Assert that a write target is inside WORKDIR and not inside the read-only
     reference tree. Hard guarantee that the reference is never modified."""
-    ap = os.path.abspath(path)
+    ap = os.path.realpath(path)
     if ap.startswith(_FORBIDDEN_PREFIXES):
         raise PermissionError(f"write into read-only reference refused: {ap}")
     if not ap.startswith(WORKDIR + "/"):

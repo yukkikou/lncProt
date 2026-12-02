@@ -1,5 +1,12 @@
+# Machine-specific configuration and generated outputs
 config.sh
-figure_build/
+/figure_build/work/
+/data/
+/results/
+/logs/
+/manuscript_package/
+/backup/
+/archive/
 __pycache__/
 *.pyc
 .DS_Store

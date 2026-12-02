@@ -6,7 +6,8 @@ The manuscript now uses three specificity readouts that were collected in
 different systems. Single cells give cell-type specificity, GTEx gives tissue
 specificity and TCGA gives disease (up-regulation) breadth. Nobody has checked
 whether, gene by gene, they describe the same property, and if they do, whether
-birth class or transcript age adds anything beyond detection rate.
+promoter context adds anything beyond detection rate. Transcript-age tests
+were retired in v46 because positional annotation matches do not date birth.
 
 This module computes per-gene cell-type specificity from the public glioma
 atlas, joins it to the GTEx tau, the pan-cancer up count and the evolutionary
@@ -18,7 +19,7 @@ annotations, and asks four questions.
      difference survive matching each lncRNA to a PCG of the same detection
      rate? tau rises as detection falls, so the raw class order cannot be read
      as biology.
-  3. Within lncRNAs, does cell-type specificity track transcript age or
+  3. Within lncRNAs, does cell-type specificity track
      promoter constraint once detection is held constant?
   4. Does cell-type specificity add anything to GTEx expression breadth in
      predicting pan-cancer up-regulation?
@@ -195,7 +196,8 @@ def main():
         V = V.join(g2[["tau_gtex", "max_tissue_mean"]])
         V = V.join(cb[["n_up", "n_de", "breadth"]].rename(
             columns={"breadth": "gtex_breadth_count"}))
-        V = V.join(ev[["age_level", "age_class"]])
+        from age_downstream_revision import JOIN_FIELDS
+        V = V.join(ev[JOIN_FIELDS])
         V = V.join(ph[["phylop_mean", "phast_mean", "tss_in_ltr"]])
         V.to_csv(safe_write_path(os.path.join(
             OUT, "gene_celltype_specificity.tsv")), sep="\t")
@@ -255,13 +257,8 @@ def main():
                                     ln2.det_rate)
         add("evolution", "partial Spearman tau_celltype vs phastCons",
             "lncRNA", r, p, n2, "controls detection")
-        r, p = spearmanr(ln2.tau_celltype, ln2.age_level, nan_policy="omit")
-        add("evolution", "Spearman tau_celltype vs transcript age level",
-            "lncRNA", r, p, int(len(ln2)), "0 human-specific to 3 eutherian")
-        r, p, n2 = partial_spearman(ln2.tau_celltype, ln2.age_level,
-                                    ln2.det_rate)
-        add("evolution", "partial Spearman tau_celltype vs age level", "lncRNA",
-            r, p, n2, "controls detection")
+        # v46: transcript-age associations retired. Annotation detection is
+        # ascertainment-sensitive and does not establish transcript age.
         # LTR-derived promoters are rarer, so the raw comparison is repeated
         # against non-LTR lncRNAs of matched detection.
         ltr = ln2[ln2.tss_in_ltr == 1].copy()
@@ -316,4 +313,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--evidence-only" in sys.argv:
+        from age_downstream_revision import refresh_specificity
+        refresh_specificity()
+    else:
+        main()

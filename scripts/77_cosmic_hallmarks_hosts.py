@@ -13,9 +13,8 @@ same census without any new data.
      hosts concentrated in particular hallmark categories, or do they span the
      census uniformly? The background is restricted to census genes, so the
      answer is not a restatement of census membership.
-  3. Fusion role and age. Are fusion-role genes over-represented among
-     partners, and are pairs at census genes older than pairs at other coding
-     genes?
+  3. Fusion role. Are fusion-role genes over-represented among partners?
+     Transcript-age comparisons were retired in v46.
 
 Outputs
   results/cosmic/cgc_hallmark_host_tests.tsv
@@ -146,27 +145,8 @@ def main():
                 add("hallmark", hname, lab, orr, p, int(a + b),
                     "{} of {} census {} genes".format(a, a + b, lab))
 
-        # ---------------- age and conservation of census pairs -------------
-        ev = pd.read_csv(os.path.join(
-            RES, "comparative", "E_transcript_age.tsv"), sep="\t",
-            index_col=0)
-        ev["base"] = ev.index.astype(str).str.split(".").str[0]
-        ev = ev.drop_duplicates("base").set_index("base")[["age_level"]]
-        div = m[m.cls == "divergent"].dropna(subset=["partner_pcg"]).copy()
-        div["pbase"] = div.partner_pcg.astype(str).str.split(".").str[0]
-        div["cgc_p"] = div.pbase.map(pcg.set_index("base").cgc).fillna(False)
-        div["tsg_p"] = div.pbase.map(pcg.set_index("base").tsg).fillna(False)
-        div = div.join(ev, on="base")
-        for flag, lab in (("cgc_p", "CGC"), ("tsg_p", "TSG")):
-            a = div[div[flag]].age_level.dropna()
-            b = div[~div[flag]].age_level.dropna()
-            if len(a) > 20 and len(b) > 20:
-                u, p = mannwhitneyu(a, b)
-                add("age", "transcript age, {} partner vs other".format(lab),
-                    "divergent", float(a.median() - b.median()), p,
-                    int(len(a) + len(b)),
-                    "median age level {:.0f} v {:.0f}".format(
-                        a.median(), b.median()))
+        # v46: transcript-age comparisons retired. Positional target
+        # annotation matches cannot support older-transcript claims.
 
         T = pd.DataFrame(rows)
         for fam, sub in T.groupby("family"):
@@ -185,4 +165,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--evidence-only" in sys.argv:
+        from age_downstream_revision import retire_census_age
+        retire_census_age()
+    else:
+        main()

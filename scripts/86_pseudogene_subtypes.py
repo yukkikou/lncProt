@@ -28,10 +28,13 @@ OUT = os.path.join(RES, "revision_checks")
 
 def origin(gt):
     gt = str(gt).lower()
+    # Match the more specific label first: "unprocessed" contains "processed".
+    if "unprocessed" in gt:
+        return "duplicated"
+    if "unitary" in gt:
+        return "unitary"
     if "processed" in gt:
         return "processed"
-    if "unprocessed" in gt or "unitary" in gt:
-        return "duplicated"
     return "other"
 
 
@@ -48,7 +51,7 @@ def main():
         sf = pd.read_csv(os.path.join(RES, "seq_features.tsv"), sep="\t",
                          low_memory=False)
         sf["base"] = sf.gene_id.astype(str).str.split(".").str[0]
-        sf = sf.drop_duplicates("base").set_index("base")[["gc", "cpg_oe"]]
+        sf = sf.drop_duplicates("base").set_index("base")[["gc", "cpg_oe", "prom_class"]]
         cage = pd.read_csv(os.path.join(RES, "cage_activity.tsv"), sep="\t",
                            low_memory=False)
         cage["base"] = cage.gene_id.astype(str).str.split(".").str[0]
@@ -61,7 +64,6 @@ def main():
         rows = []
         for cls in ("pseudogene", "transcribed_pseudogene"):
             sub = m[m.cls == cls].copy()
-            sub = sub[sub.partner_pcg.notna() | True]
             sub["origin"] = [origin(genes.gene_type.get(g, ""))
                              for g in sub.index]
             for (org, trans), g in sub.groupby(
@@ -75,7 +77,7 @@ def main():
                     frac_cage_active=float(
                         g.base.map(cage.active).mean()),
                     frac_high_cpg=float(
-                        (g.base.map(sf.cpg_oe) >= 0.6).mean()),
+                        g.base.map(sf.prom_class).eq("HCP").mean()),
                     mean_gc=float(g.base.map(sf.gc).mean()),
                     mean_te_cov=float(
                         te.reindex(g.index).te_cov.mean()),
@@ -91,14 +93,12 @@ def main():
         pcg = m[m.group == "pcg"]
         bg = dict(
             cage=float(pcg.base.map(cage.active).mean()),
-            hcp=float((pcg.base.map(sf.cpg_oe) >= 0.6).mean()),
+            hcp=float(pcg.base.map(sf.prom_class).eq("HCP").mean()),
             te=float(te.reindex(pcg.index).te_cov.mean()),
             tltr=float(te.reindex(pcg.index).tss_in_ltr.mean()),
             phast=float(pcg.base.map(ph.phast_mean).median()))
         tests = []
         for r in T.itertuples():
-            sub = m[m.cls == r.cls][m[m.cls == r.cls].base.isin(
-                m[m.cls == r.cls].base)]
             tests.append(dict(subset=r.subset, n=r.n,
                               or_cage_vs_pcg=float(
                                   fisher_exact([[round(r.frac_cage_active * r.n),

@@ -13,6 +13,9 @@ Algorithm (Kent-style endpoint mapping):
 Reference chain file is read READ-ONLY.
 """
 from bisect import bisect_right
+
+BIN = 1000000
+MAX_SPAN = 100000000
 from collections import defaultdict
 
 
@@ -30,6 +33,7 @@ class Chain:
 class ChainDB:
     def __init__(self, chain_path):
         self.by_tname = defaultdict(list)
+        self._bin_cache = {}
         self._parse(chain_path)
         for lst in self.by_tname.values():
             lst.sort(key=lambda c: c.t_start)
@@ -93,34 +97,56 @@ class ChainDB:
         if end <= start:
             return None
         had_chr = chrom.lower().startswith("chr")
-        cands = self.by_tname.get(self._canon(chrom))
+        cands = None
+        for k in (chrom, self._canon(chrom), "chr" + self._canon(chrom)):
+            if k in self.by_tname:
+                cands = self.by_tname[k]
+                key = k
+                break
         if not cands:
             return None
-        # candidate chains whose t-range covers [start, end-1]
+        # candidate chains whose t-range covers [start, end-1]. UCSC chains are
+        # sorted by t_start, not by t_end, so a bisect on t_end is invalid.
+        # Index the chains by 1 Mb bins and scan only the bins that can cover
+        # the interval.
         import bisect
-        lo = bisect.bisect_right(cands, start - 1, key=lambda c: c.t_end)  # first chain with t_end > start-1
-        mapped, gaps = None, 0
-        for c in cands[lo:]:
-            if c.t_start > end - 1:
-                break
-            if not (c.t_start <= start and end - 1 < c.t_end):
-                continue
-            qs = self._lift_pos(c, start)
-            qe = self._lift_pos(c, end - 1)
-            if qs is None or qe is None:
-                continue
-            gaps = self._gap_count(c, start, end)
-            qname = c.q_name
-            if had_chr and not qname.lower().startswith("chr"):
-                qname = "chr" + qname
-            if c.q_strand == "+":
-                mapped = (qname, qs, qe + 1, "+")
-            else:
-                ps = c.q_size - qe - 1
-                pe = c.q_size - qs
-                mapped = (qname, ps, pe, "-")
-            break
-        if mapped is None:
+        index = self._bin_cache.get(key)
+        if index is None:
+            index = defaultdict(list)
+            for k, c in enumerate(cands):
+                for bn in range(c.t_start // BIN, (c.t_end - 1) // BIN + 1):
+                    index[bn].append(k)
+            self._bin_cache[key] = index
+        lo = max(0, start // BIN - MAX_SPAN // BIN)
+        hi = end // BIN
+        seen = set()
+        best = None
+        for bn in range(lo, hi + 1):
+            for k in index.get(bn, ()):
+                if k in seen:
+                    continue
+                seen.add(k)
+                c = cands[k]
+                if not (c.t_start <= start and end - 1 < c.t_end):
+                    continue
+                qs = self._lift_pos(c, start)
+                qe = self._lift_pos(c, end - 1)
+                if qs is None or qe is None:
+                    continue
+                if best is None or (c.t_end - c.t_start) > (
+                        best[0].t_end - best[0].t_start):
+                    best = (c, qs, qe, self._gap_count(c, start, end))
+        if best is None:
             return None
+        c, qs, qe, gaps = best
+        qname = c.q_name
+        if had_chr and not qname.lower().startswith("chr"):
+            qname = "chr" + qname
+        if c.q_strand == "+":
+            mapped = (qname, qs, qe + 1, "+")
+        else:
+            ps = c.q_size - qe - 1
+            pe = c.q_size - qs
+            mapped = (qname, ps, pe, "-")
         return dict(chrom=mapped[0], start=mapped[1], end=mapped[2],
                     strand=mapped[3], gaps=gaps)

@@ -23,6 +23,12 @@ from sklearn.model_selection import StratifiedKFold
 from sklearn.metrics import (f1_score, confusion_matrix, roc_auc_score,
                              roc_curve)
 from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import make_pipeline
+from sklearn.metrics import balanced_accuracy_score, cohen_kappa_score, \
+    precision_recall_fscore_support
+import hashlib
+import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pylib.progress import step, safe_write_path, df_to_md, WORKDIR
@@ -34,6 +40,74 @@ TD = os.path.join(WORKDIR, "data", "tissue_disease")
 CLASSES = ["divergent", "antisense", "intronic", "sense_overlapping",
            "intergenic"]
 SEED = 42
+# Fixed published schema. Never select features using held-out distributions.
+FEATURES_A = ["gc", "cpg_oe", "cpg_density", "TATA", "Inr", "CCAAT",
+              "GCbox", "cpg_island", "prom_class", "te_cov", "te_frac_LTR",
+              "te_frac_LINE", "te_frac_SINE", "te_frac_DNA", "tss_in_te",
+              "tss_in_ltr", "phast_mean", "prom_like", "enh_like"]
+
+
+def classifier_a():
+    """Fresh preprocessing/estimator pair for each training fold."""
+    return make_pipeline(
+        SimpleImputer(strategy="median", keep_empty_features=True),
+        HistGradientBoostingClassifier(max_depth=6, learning_rate=0.08,
+                                       max_iter=400, random_state=SEED))
+
+
+def fold_audit(model, raw, tr, te, fold, groups=None):
+    """Verify fitted medians and retained schema against training rows only."""
+    imputer = model.named_steps["simpleimputer"]
+    expected = raw.iloc[tr].median().fillna(0).to_numpy()
+    np.testing.assert_allclose(imputer.statistics_, expected, rtol=0, atol=0)
+    assert list(imputer.feature_names_in_) == FEATURES_A
+    assert imputer.transform(raw.iloc[te]).shape == (len(te), len(FEATURES_A))
+    assert not np.intersect1d(tr, te).size
+    if groups is not None:
+        assert not set(groups[tr]) & set(groups[te])
+    return [dict(fold=fold, feature=c, train_median=float(expected[j]),
+                 train_missing=int(raw.iloc[tr][c].isna().sum()),
+                 test_missing=int(raw.iloc[te][c].isna().sum()),
+                 n_train=len(tr), n_test=len(te), train_only_fit_verified=True,
+                 test_chromosomes="|".join(sorted(set(groups[te])))
+                 if groups is not None else "")
+            for j, c in enumerate(FEATURES_A)]
+
+
+def write_audit(raw, y, yhat, splits, audit, prefix, prob=None, groups=None):
+    """Store OOF row provenance, fold-local fill values, and missingness."""
+    folds = np.zeros(len(y), dtype=int)
+    seen = np.zeros(len(y), dtype=int)
+    for k, (tr, te) in enumerate(splits, 1):
+        folds[te] = k
+        seen[te] += 1
+    assert np.all(seen == 1)
+    rows = pd.DataFrame(dict(gene_id=raw.index, row_position=np.arange(len(y)),
+                             fold=folds, cls=y, prediction=yhat))
+    if groups is not None:
+        rows["chrom"] = groups
+    if prob is not None:
+        for j, c in enumerate(CLASSES):
+            rows["prob_" + c] = prob[:, j]
+        np.testing.assert_allclose(prob.sum(axis=1), 1)
+    rows.to_csv(safe_write_path(prefix + "_oof.tsv"), sep="\t", index=False)
+    pd.DataFrame(audit).to_csv(safe_write_path(prefix + "_preprocessing.tsv"),
+                              sep="\t", index=False)
+    pd.DataFrame(dict(feature=FEATURES_A, missing=raw.isna().sum().values,
+                      dtype=raw.dtypes.astype(str).values)).to_csv(
+        safe_write_path(prefix + "_missingness.tsv"), sep="\t", index=False)
+    manifest = dict(n_loci=len(y), features=FEATURES_A, seed=SEED,
+                    split="GroupKFold(5), chromosome" if groups is not None
+                    else "StratifiedKFold(5, shuffle=True, random_state=42)",
+                    preprocessing="fixed 19 columns; train-fold median imputation",
+                    oof_once_per_locus=True,
+                    row_order_sha256=hashlib.sha256(
+                        "\n".join(raw.index.astype(str)).encode()).hexdigest(),
+                    fold_assignment_sha256=hashlib.sha256(
+                        folds.astype("<i8").tobytes()).hexdigest())
+    with open(safe_write_path(prefix + "_provenance.json"), "w") as fh:
+        json.dump(manifest, fh, indent=2)
+        fh.write("\n")
 
 
 # ---------------------------------------------------------------- feature A --
@@ -65,28 +139,56 @@ def build_feature_table():
 def task_a(st):
     X = build_feature_table()
     sub = X[X.cls.isin(CLASSES)].copy()
-    feats = [c for c in sub.columns if c not in ("cls", "group")]
-    feats = [c for c in feats if sub[c].notna().mean() > 0.8]
-    Xs = sub[feats].fillna(sub[feats].median(numeric_only=True))
+    feats = FEATURES_A
+    Xs = sub[feats]
+    assert Xs.index.is_unique
     y = sub.cls.values
     skf = StratifiedKFold(5, shuffle=True, random_state=SEED)
-    clf = HistGradientBoostingClassifier(max_depth=6, learning_rate=0.08,
-                                         max_iter=400, random_state=SEED)
+    splits = list(skf.split(Xs, y))
     yhat = np.empty(len(y), dtype=object)
     prob = np.zeros((len(y), len(CLASSES)))
-    for tr, te in skf.split(Xs, y):
+    audit = []
+    first_model = None
+    for fold, (tr, te) in enumerate(splits, 1):
+        clf = classifier_a()
         clf.fit(Xs.iloc[tr], y[tr])
+        audit.extend(fold_audit(clf, Xs, tr, te, fold))
         yhat[te] = clf.predict(Xs.iloc[te])
-        prob[te] = clf.predict_proba(Xs.iloc[te])
+        # Estimator classes are alphabetical, unlike the display class order.
+        order = [list(clf.classes_).index(c) for c in CLASSES]
+        prob[te] = clf.predict_proba(Xs.iloc[te])[:, order]
+        if fold == 1:
+            first_model = clf
+        st.note(f"A fold {fold}: train={len(tr)} test={len(te)}; "
+                "training-only median fit verified")
+    write_audit(Xs, y, yhat, splits, audit, os.path.join(OUT, "A"), prob=prob)
+    p, r, f, n = precision_recall_fscore_support(
+        y, yhat, labels=CLASSES, zero_division=0)
+    majority = sub.cls.mode().iloc[0]
+    baseline = np.full(len(y), majority, dtype=object)
+    bp, br, bf, _ = precision_recall_fscore_support(
+        y, baseline, labels=CLASSES, zero_division=0)
+    pd.DataFrame(dict(class_=CLASSES, precision=p, recall=r, f1=f, support=n,
+                      baseline_precision=bp, baseline_recall=br,
+                      baseline_f1=bf)).rename(columns={"class_": "class"}).to_csv(
+        safe_write_path(os.path.join(OUT, "A_per_class.tsv")),
+        sep="\t", index=False)
+    metrics = dict(top1_accuracy=float((y == yhat).mean()),
+                   macro_f1=f1_score(y, yhat, average="macro"),
+                   balanced_accuracy=balanced_accuracy_score(y, yhat),
+                   cohens_kappa=cohen_kappa_score(y, yhat), n_loci=len(y),
+                   n_features=len(feats), folds=len(splits))
+    pd.DataFrame([dict(metric=k, value=v) for k, v in metrics.items()]).to_csv(
+        safe_write_path(os.path.join(OUT, "A_v46_metrics.tsv")),
+        sep="\t", index=False)
     macro = f1_score(y, yhat, average="macro")
     acc = float((y == yhat).mean())
     cm = confusion_matrix(y, yhat, labels=CLASSES)
     pd.DataFrame(cm, index=CLASSES, columns=CLASSES).to_csv(safe_write_path(
         os.path.join(OUT, "A_confusion.tsv")), sep="\t")
-    # feature importance via permutation-lite: single holdout refit
-    tr, te = next(StratifiedKFold(5, shuffle=True, random_state=SEED)
-                  .split(Xs, y))
-    clf.fit(Xs.iloc[tr], y[tr])
+    # Single held-out-fold permutation importance, reusing that fold's model.
+    tr, te = splits[0]
+    clf = first_model
     base = f1_score(y[te], clf.predict(Xs.iloc[te]), average="macro")
     imps = []
     # Seeded generator so the permutation importances are reproducible across
@@ -250,30 +352,83 @@ def task_b(st):
 
 # ---------------------------------------------------------------- score --- C --
 def task_c(st):
-    genes = pd.read_csv(os.path.join(TD, "toil_genes.tsv"), sep="\t",
+    # Explicit isolated paths prevent accidental consumption/replacement of
+    # historical shared expression caches and C score tables.
+    c_input = os.environ.get("LNCPROT_SCORE_INPUT")
+    c_output = os.environ.get("LNCPROT_SCORE_OUTPUT")
+    isolated = os.path.realpath(os.path.join(RES, "expression_v46")) + os.sep
+    if not c_input or not c_output:
+        raise ValueError("C requires LNCPROT_SCORE_INPUT and LNCPROT_SCORE_OUTPUT "
+                         "within results/expression_v46")
+    c_input, c_output = map(os.path.realpath, (c_input, c_output))
+    if not all(p.startswith(isolated) for p in (c_input, c_output)):
+        raise ValueError("C input/output must be inside results/expression_v46")
+    genes = pd.read_csv(os.path.join(c_input, "toil_genes.tsv"), sep="\t",
                         index_col=0)
-    d = np.nan_to_num(np.load(os.path.join(TD, "toil_class_expr.npz"))["M"])
-    samp = pd.read_csv(os.path.join(TD, "toil_samples.tsv"), sep="\t")
+    cache = os.path.join(c_input, "toil_class_expr.npz")
+    with np.load(cache) as z:
+        d = z["M"]
+    samp = pd.read_csv(os.path.join(c_input, "toil_samples.tsv"), sep="\t")
+    assert d.shape == (len(genes), len(samp))
+    assert genes.index.is_unique and samp["sample"].is_unique
+    if not np.isfinite(d).all() or (d < 0).any():
+        raise ValueError("LTR score requires finite nonnegative log2(TPM+1) cache")
     lnc = genes.cls.isin(CLASSES).values
     ltr = (genes.tss_in_ltr == 1).fillna(False).values & lnc
     oth = lnc & ~ltr
-    score = d[ltr].mean(axis=0) - d[oth].mean(axis=0)
+    assert ltr.any() and oth.any()
+    # Use float64 accumulation for stable means over the fixed gene sets.
+    score = d[ltr].mean(axis=0, dtype=np.float64) - d[oth].mean(
+        axis=0, dtype=np.float64)
     sc_df = pd.DataFrame({"sample": samp["sample"].values, "score": score,
                           "cancer": samp.cancer.values,
                           "condition": samp.condition.values})
-    # TCGA LGG/GBM dose-response (tumour vs normal within cancer)
+    sc_df = sc_df[sc_df.cancer.isin(["TCGA-LGG", "TCGA-GBM"]) &
+                  sc_df.condition.isin(["tumor", "normal"])].copy()
+    assert np.isfinite(sc_df.score).all()
+    sc_df.to_csv(safe_write_path(os.path.join(c_output, "C_ltr_score_samples.tsv")),
+                 sep="\t", index=False)
+    # Include all observed groups, including five GBM normals. Preserve an
+    # explicit zero-count LGG-normal row in the audit table, not a plotted value.
     rows = []
+    count_rows = []
     for can in ["TCGA-LGG", "TCGA-GBM"]:
         for cond in ["tumor", "normal"]:
             v = sc_df[(sc_df.cancer == can) &
-                      (sc_df.condition == cond)]["score"].dropna()
-            if len(v) >= 10:
-                rows.append(dict(cohort=can, condition=cond, n=len(v),
-                                 mean_score=float(v.mean()),
-                                 sd=float(v.std())))
+                      (sc_df.condition == cond)]["score"]
+            row = dict(cohort=can, condition=cond, n=len(v),
+                       mean_score=float(v.mean()), sd=float(v.std()))
+            count_rows.append(row)
+            if len(v):
+                rows.append(row)
     t = pd.DataFrame(rows)
-    t.to_csv(safe_write_path(os.path.join(OUT, "C_ltr_score_tcga.tsv")),
-             sep="\t", index=False)
+    for filename in ["C_ltr_score_tcga.tsv", "C_ltr_score_tcga_tumour_normal.tsv"]:
+        t.to_csv(safe_write_path(os.path.join(c_output, filename)),
+                 sep="\t", index=False)
+    pd.DataFrame(count_rows).to_csv(safe_write_path(os.path.join(
+        c_output, "C_ltr_score_group_audit.tsv")), sep="\t", index=False)
+    def file_hash(path):
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(8 * 1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    provenance = dict(
+        expression_scale="log2(TPM+1), corrected from Xena log2(TPM+0.001)",
+        formula="mean_log2TPMplus1_LTR_lnc_minus_mean_log2TPMplus1_other_lnc",
+        n_ltr_genes=int(ltr.sum()), n_other_lnc_genes=int(oth.sum()),
+        matrix_shape=list(d.shape), n_tcga_glioma_samples=len(sc_df),
+        slurm_job_id=os.environ.get("SLURM_JOB_ID"),
+        input_sha256={os.path.basename(p): file_hash(p) for p in [cache,
+            os.path.join(c_input, "toil_genes.tsv"),
+            os.path.join(c_input, "toil_samples.tsv")]},
+        input_directory=c_input, output_directory=c_output,
+        missing_value_policy="reject nonfinite input; no zero-filling",
+        small_groups="retain all observed groups; absent groups in group audit only")
+    with open(safe_write_path(os.path.join(c_output, "C_ltr_score_provenance.json")),
+              "w") as fh:
+        json.dump(provenance, fh, indent=2)
+        fh.write("\n")
     st.note("C: " + "; ".join(f"{r.cohort} {r.condition}: {r.mean_score:+.3f}"
                               f" (n={r.n})" for r in t.itertuples()))
     return t
@@ -365,6 +520,16 @@ def fig10(A, B, C):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", nargs="?", choices=["A", "C", "all"], default="all",
+                        help="A classifier or C fixed-expression score, without figures")
+    args = parser.parse_args()
+    if args.mode in ["A", "C"]:
+        with step(f"24_ml_{args.mode}_v46") as st:
+            os.makedirs(OUT, exist_ok=True)
+            (task_a if args.mode == "A" else task_c)(st)
+        return
     with step("24_ml_extensions") as st:
         os.makedirs(OUT, exist_ok=True)
         A = task_a(st)

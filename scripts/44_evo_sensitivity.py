@@ -6,8 +6,8 @@
    nearest-neighbour matched differences (class vs PCG).
 2. High-confidence lncRNA subset (CAGE-refined TSS) sensitivity for key
    conservation/patch/TE metrics.
-3. Age-assignment sensitivity: age-class composition and age-phyloP
-   correlation in all vs high-confidence lncRNAs.
+3. Annotation-evidence composition and phyloP association in all vs
+   high-confidence lncRNAs.
 Outputs -> results/evo_sensitivity/*.tsv + step summary.
 """
 import os
@@ -155,31 +155,9 @@ def main():
         H.to_csv(safe_write_path(os.path.join(
             OUT, "highconf_tests.tsv")), sep="\t", index=False)
 
-        # ---- 3. age assignment sensitivity ----------------------------
-        age = pd.read_csv(os.path.join(RES, "comparative",
-                                       "E_transcript_age.tsv"), sep="\t",
-                          index_col=0)[["age_level", "age_class"]]
-        ph = pd.read_csv(os.path.join(RES, "phylop", "phylop_per_gene.tsv"),
-                         sep="\t", index_col=0, low_memory=False)[
-            ["phylop_mean"]]
-        a = meta[["group", "cage_refined"]].join(age).join(ph)
-        a = a[a.group == "lnc"]
-        rows = []
-        for label, sub in [("all_lnc", a),
-                           ("highconf_lnc", a[a.cage_refined == 1])]:
-            vc = sub.age_class.value_counts(normalize=True)
-            ok = sub[["age_level", "phylop_mean"]].dropna()
-            r, p = spearmanr(ok.age_level, ok.phylop_mean)
-            rows.append(dict(group=label, n=len(sub),
-                             human_specific=float(vc.get("human_specific", 0)),
-                             primate=float(vc.get("primate", 0)),
-                             mammalian=float(vc.get("mammalian", 0)),
-                             eutherian=float(vc.get("eutherian", 0)),
-                             rho_age_phylop=float(r), pval=float(p),
-                             n_corr=len(ok)))
-        A = pd.DataFrame(rows)
-        A.to_csv(safe_write_path(os.path.join(
-            OUT, "age_sensitivity.tsv")), sep="\t", index=False)
+        # Annotation composition and detectability sensitivity, never dated age.
+        from age_downstream_revision import sensitivity_evidence
+        A = sensitivity_evidence()
 
         st.note("partial corr: " + "; ".join(
             "{} {} rho={:.3f} p={:.1e}".format(r.metric, r.cls,
@@ -190,10 +168,6 @@ def main():
             "{} {} med={:+.3f}".format(r.metric, r.cls, r.median_diff)
             for r in M.itertuples() if r.metric ==
             "prom_minus_body_phylop"))
-        st.note("age sensitivity: " + "; ".join(
-            "{} n={} human={:.1%} rho={:.3f}".format(
-                r.group, r.n, r.human_specific, r.rho_age_phylop)
-            for r in A.itertuples()))
         st.summary_md("results/evo_sensitivity/step_summaries/44.md",
                       "44 evolutionary sensitivity analyses",
                       "## Partial Spearman (GC, length, expression, TE)\n\n"
@@ -202,10 +176,14 @@ def main():
                       + df_to_md(M, ".3f", max_rows=60)
                       + "\n\n## High-confidence lncRNA subset\n\n"
                       + df_to_md(H, ".3f", max_rows=60)
-                      + "\n\n## Age sensitivity\n\n" + df_to_md(A, ".3f"))
+                      + "\n\n## Annotation evidence sensitivity\n\n" + df_to_md(A, ".3f"))
 
 
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(os.path.join(OUT, "step_summaries"), exist_ok=True)
-    main()
+    if "--evidence-only" in sys.argv:
+        from age_downstream_revision import sensitivity_evidence
+        sensitivity_evidence()
+    else:
+        main()

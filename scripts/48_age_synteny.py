@@ -1,16 +1,13 @@
 #!/usr/bin/env python
-"""48_age_synteny.py — strand-agnostic, synteny-based lncRNA age assignment.
+"""48: strand-agnostic annotation-supported syntenic gene-body detection.
 
-Instead of matching TSS points (strand-biased and prone to neighbour-TSS
-false positives), lift each human lncRNA gene body and require reciprocal
-gene-body overlap (>=50% of both intervals) with a target-species gene.
-Species: macaque, mouse, rat; deepest presence defines the age level.
-Outputs -> results/comparative/E_transcript_age_synteny.tsv.
+Lift human lncRNA endpoints through one chain. Require target span >= half
+source length and >=50% overlap of both mapped and annotated intervals.
+Retain all accepted gene IDs and biotypes. This is interval overlap, not
+reciprocal-best orthology. Mouse and rat provide equivalent ancestral evidence.
 """
-import gzip
 import os
 import sys
-from bisect import bisect_right
 from collections import defaultdict
 
 import numpy as np
@@ -19,42 +16,17 @@ from scipy.stats import chi2_contingency
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pylib.progress import step, safe_write_path, df_to_md, WORKDIR
-from pylib.chainlift import ChainDB
+from pylib import age_evidence as ae
 
 RES = os.path.join(WORKDIR, "results")
 CMP = os.path.join(WORKDIR, "data", "comparative")
 OUT = os.path.join(RES, "comparative")
-CLASSES = ["divergent", "antisense", "intronic", "sense_overlapping",
-           "intergenic"]
-SPECIES = [("macaque", 1, "chains/hg38ToRheMac10.over.chain.gz",
-            "gtf/Macaca_mulatta.Mmul_10.116.gtf.gz"),
-           ("mouse", 2, "chains/hg38ToMm39.over.chain.gz",
-            "gtf/Mus_musculus.GRCm39.116.gtf.gz"),
-           ("rat", 3, "chains/hg38ToRn7.over.chain.gz",
-            "gtf/Rattus_norvegicus.mRatBN7.2.110.gtf.gz")]
-
-
-def get_cands(db, chrom):
-    for key in (chrom, db._canon(chrom), "chr" + db._canon(chrom)):
-        if key in db.by_tname:
-            return db.by_tname[key]
-    return None
-
-
-def open_chain(path):
-    if path.endswith(".gz"):
-        plain = path[:-3]
-        if not os.path.exists(plain):
-            with gzip.open(path, "rt") as fi, open(plain, "w") as fo:
-                for line in fi:
-                    fo.write(line)
-        return plain
-    return path
+SPECIES = ae.SPECIES
 
 
 def load_genes(gtf):
-    """chrom -> (starts, ends, ids, biotypes), sorted by start."""
-    d = defaultdict(lambda: ([], [], [], []))
+    data = defaultdict(list)
+    import gzip
     with gzip.open(gtf, "rt") as fh:
         for line in fh:
             if line.startswith("#"):
@@ -62,147 +34,104 @@ def load_genes(gtf):
             f = line.rstrip("\n").split("\t")
             if len(f) < 9 or f[2] != "gene":
                 continue
-            attr = f[8]
-            gid = attr.split('gene_id "')[1].split('"')[0]
-            bt = ""
-            for key in ("gene_biotype", "gene_type"):
-                if key + ' "' in attr:
-                    bt = attr.split(key + ' "')[1].split('"')[0]
-                    break
-            d[f[0]][0].append(int(f[3]) - 1)
-            d[f[0]][1].append(int(f[4]))
-            d[f[0]][2].append(gid)
-            d[f[0]][3].append(bt)
+            a = ae.attrs(f[8])
+            data[ae.canon(f[0])].append((int(f[3]) - 1, int(f[4]),
+                a.get("gene_id", ""), a.get("gene_biotype", a.get("gene_type", "")), f[6]))
     out = {}
-    B = 1000000
-    for c, (s, e, g, b) in d.items():
-        s2, e2 = np.array(s), np.array(e)
-        gg = np.array(g, dtype=object)
-        bb = np.array(b, dtype=object)
+    for chrom, rows in data.items():
         bins = defaultdict(list)
-        for k in range(len(s2)):
-            for bn in range(int(s2[k] // B), int((e2[k] - 1) // B) + 1):
-                bins[bn].append(k)
-        out[c] = (s2, e2, gg, bb, bins)
+        for i, r in enumerate(rows):
+            for bn in range(r[0] // 1000000, (r[1] - 1) // 1000000 + 1):
+                bins[bn].append(i)
+        out[chrom] = rows, bins
     return out
 
 
-def lift_pos(chain, pos):
-    i = bisect_right(chain.block_t, pos) - 1
-    if i < 0:
-        return None
-    bt, bq, size = chain.blocks[i]
-    off = pos - bt
-    if off < 0 or off >= size:
-        return None
-    return bq + off
-
-
-def lift_interval(db, chrom, s, e):
-    cands = get_cands(db, chrom)
-    if not cands:
-        return None
-    for c in cands:
-        if not (c.t_start <= s and e - 1 < c.t_end):
-            continue
-        qs, qe = lift_pos(c, s), lift_pos(c, e - 1)
+def lift_interval(db, chrom, start, end):
+    for ch in ae.candidates(db, chrom, start, end):
+        qs, qe = db._lift_pos(ch, start), db._lift_pos(ch, end - 1)
         if qs is None or qe is None:
             continue
-        if c.q_strand == "+":
-            return dict(chrom=c.q_name, start=qs, end=qe + 1)
-        return dict(chrom=c.q_name, start=c.q_size - qe - 1,
-                    end=c.q_size - qs)
+        if ch.q_strand == "+":
+            return dict(chrom=ch.q_name, start=qs, end=qe + 1, orientation="+")
+        return dict(chrom=ch.q_name, start=ch.q_size - qe - 1,
+                    end=ch.q_size - qs, orientation="-")
     return None
+
+
+def body_matches(target, chrom, start, end):
+    entry = target.get(ae.canon(chrom))
+    if entry is None:
+        return []
+    rows, bins = entry
+    candidates = set()
+    for bn in range(start // 1000000, (end - 1) // 1000000 + 1):
+        candidates.update(bins.get(bn, []))
+    matches = []
+    for k in sorted(candidates):
+        s, e, gid, bt, strand = rows[k]
+        ov = min(e, end) - max(s, start)
+        if ov > 0 and ov >= 0.5 * (end - start) and ov >= 0.5 * (e - s):
+            matches.append(dict(gene_id=gid, biotype=bt, strand=strand,
+                                overlap_bp=ov, mapped_fraction=ov / (end - start),
+                                target_fraction=ov / (e - s)))
+    return sorted(matches, key=lambda r: r["gene_id"])
 
 
 def main():
     with step("48_age_synteny") as st:
         meta = pd.read_csv(os.path.join(RES, "gene_master_table.tsv"),
                            sep="\t", index_col=0, low_memory=False)
-        genes = pd.read_csv(os.path.join(WORKDIR, "data", "genes",
-                                         "genes.tsv"), sep="\t",
-                            low_memory=False)
-        genes = genes.set_index("gene_id")
-        lnc = meta[meta.group == "lnc"].index
-        g = genes.reindex(lnc)
-        st.note("human lnc genes: {}".format(len(g)))
-
+        genes = pd.read_csv(os.path.join(WORKDIR, "data", "genes", "genes.tsv"),
+                            sep="\t", low_memory=False).set_index("gene_id")
+        g = genes.reindex(meta.index[meta.group == "lnc"])
         res = pd.DataFrame(index=g.index)
-        for sp, level, chain_rel, gtf_rel in SPECIES:
-            db = ChainDB(open_chain(os.path.join(CMP, chain_rel)))
-            tgt = load_genes(os.path.join(CMP, gtf_rel))
-            present = []
-            for gid, r in g.iterrows():
-                if pd.isna(r.chr) or pd.isna(r.start):
-                    present.append(0)
-                    continue
-                lf = lift_interval(db, str(r.chr),
-                                   int(r.start) - 1, int(r.end))
-                if lf is None:
-                    present.append(0)
-                    continue
-                qc, qs, qe = lf["chrom"], lf["start"], lf["end"]
-                if qe - qs < 0.5 * (r.end - r.start):
-                    present.append(0)
-                    continue
-                arr = tgt.get(qc) or tgt.get(qc.replace("chr", ""))
-                if arr is None:
-                    present.append(0)
-                    continue
-                starts, ends, ids, bts, bins = arr
-                cand = set()
-                for bn in range(int(qs // 1000000),
-                                int((qe - 1) // 1000000) + 1):
-                    cand.update(bins.get(bn, []))
-                hit = 0
-                for k in cand:
-                    ov = min(ends[k], qe) - max(starts[k], qs)
-                    if ov <= 0:
-                        continue
-                    if ov >= 0.5 * (qe - qs) and ov >= 0.5 * (ends[k] -
-                                                              starts[k]):
-                        hit = 1
-                        break
-                present.append(hit)
-            res[sp] = present
-            st.note("{}: syntenic present={}/{} ({:.1%})".format(
-                sp, int(np.sum(present)), len(present),
-                np.mean(present)))
-        res["age_level"] = 0
-        for sp, level, _, _ in SPECIES:
-            res["age_level"] = np.maximum(res["age_level"],
-                                          res[sp] * level)
-        lab = {0: "human_specific", 1: "primate", 2: "mammalian",
-               3: "eutherian"}
-        res["age_class"] = res["age_level"].map(lab)
-        res.to_csv(safe_write_path(os.path.join(
-            OUT, "E_transcript_age_synteny.tsv")), sep="\t")
-
-        m = meta[["strand", "cls", "group"]].join(res)
-        tab = pd.crosstab(m[m.group == "lnc"].cls,
-                          m[m.group == "lnc"].age_class)
-        st.note("age composition:\n" + tab.to_string())
-        # strand bias check
+        for sp, _, chain_rel, gtf_rel in SPECIES:
+            db = ae.AgeChainDB(os.path.join(CMP, chain_rel))
+            target = load_genes(os.path.join(CMP, gtf_rel))
+            records = []
+            for r in g.itertuples():
+                valid = (pd.notna(r.chr) and pd.notna(r.start) and pd.notna(r.end)
+                         and r.start >= 1 and r.end >= r.start)
+                rec = ae.empty_record("mapping_failed" if valid else "invalid_source")
+                lf = lift_interval(db, str(r.chr), int(r.start) - 1, int(r.end)) if valid else None
+                if lf is not None:
+                    qs, qe = lf["start"], lf["end"]
+                    rec.update(mapped=1, target_chrom=lf["chrom"], target_start0=qs,
+                               target_end0=qe, chain_orientation=lf["orientation"])
+                    # An endpoint-mapped envelope can span unaligned gaps. This
+                    # legacy span gate is not a minimum aligned-base fraction.
+                    if qe - qs < 0.5 * (r.end - r.start + 1):
+                        rec["status"] = "mapped_span_filtered"
+                    else:
+                        ae.annotate_record(rec, body_matches(target, lf["chrom"], qs, qe))
+                records.append(rec)
+            ae.add_species(res, sp, records)
+            st.note("{}: detected={}/{} mapped={} assessable={}".format(
+                sp, int(res[sp].sum()), len(res), int(res[sp + "_mapped"].sum()),
+                int(res[sp + "_assessable"].sum())))
+            del db, target
+        ae.classify_evidence(res)
+        res.to_csv(safe_write_path(os.path.join(OUT, "E_transcript_age_synteny.tsv")), sep="\t")
+        tab = ae.class_table(meta, res)
+        tab.to_csv(safe_write_path(os.path.join(OUT, "E_class_x_age_synteny.tsv")), sep="\t")
         rows = []
+        m = meta.loc[res.index, ["strand"]].join(res)
         for sp, _, _, _ in SPECIES:
-            a = m.loc[(m.group == "lnc") & (m.strand == "+"), sp]
-            b = m.loc[(m.group == "lnc") & (m.strand == "-"), sp]
-            chi2, p, _, _ = chi2_contingency([[int(a.sum()),
-                                              int(len(a) - a.sum())],
-                                             [int(b.sum()),
-                                              int(len(b) - b.sum())]])
-            rows.append(dict(species=sp, plus=float(a.mean()),
-                             minus=float(b.mean()), chi2=chi2, pval=p))
-        S = pd.DataFrame(rows)
-        S.to_csv(safe_write_path(os.path.join(
-            OUT, "age_synteny_strand_check.tsv")), sep="\t", index=False)
-        st.note("strand check: " + "; ".join(
-            "{} +{:.3f}/-{:.3f} p={:.1e}".format(
-                r.species, r.plus, r.minus, r.pval) for r in S.itertuples()))
+            a, b = (m.loc[m.strand == strand, sp] for strand in ("+", "-"))
+            chi2, p, _, _ = chi2_contingency([[a.sum(), len(a) - a.sum()],
+                                             [b.sum(), len(b) - b.sum()]])
+            rows.append(dict(species=sp, plus=a.mean(), minus=b.mean(), chi2=chi2, pval=p))
+        strand_check = pd.DataFrame(rows)
+        strand_check.to_csv(safe_write_path(os.path.join(OUT, "age_synteny_strand_check.tsv")),
+                            sep="\t", index=False)
         st.summary_md("results/comparative/step_summaries/48_age.md",
-                      "48 synteny-based age assignment",
-                      "## Class x age\n\n" + df_to_md(tab.reset_index(), "d")
-                      + "\n\n## Strand check\n\n" + df_to_md(S, ".3f"))
+                      "48 annotation-supported syntenic gene-body detection",
+                      "Strand-agnostic >=50% overlap of each interval. Target biotypes "
+                      "are separated. No identity-aware orthology or birth-age claim. "
+                      "Failed mapping and span filtering remain explicit.\n\n"
+                      + df_to_md(tab.reset_index(), "d") + "\n\n"
+                      + df_to_md(strand_check, ".4f"))
 
 
 if __name__ == "__main__":

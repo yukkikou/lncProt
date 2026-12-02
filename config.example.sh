@@ -7,11 +7,16 @@
 set -euo pipefail
 
 # ---- Workdir (only writable area) -------------------------------------------
-export WORKDIR=/media/share/workdir/1610305236/lncProt
+export LNCPROT_DIR="${LNCPROT_DIR:-${WORKDIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}}"
+export WORKDIR="$LNCPROT_DIR"
 export DATA=$WORKDIR/data
 export RESULTS=$WORKDIR/results
 export LOGS=$WORKDIR/logs
 export FIGS=$WORKDIR/figures
+# Corrected expression outputs are mandatory for current expression panels.
+export LNCPROT_EXPRESSION_RESULTS="$WORKDIR/results/expression_v46"
+# Plate assembly records are generated here and excluded from git.
+export LNCPROT_ASSEMBLY_DIR="$WORKDIR/figure_build/work/assembly"
 
 # ---- Read-only reference / database roots ------------------------------------
 export REF=/media/share/resource/reference
@@ -32,7 +37,7 @@ export JASPAR_LOCAL=$DB/JASPAR/JASPAR2024_CORE_non-redundant_pfms_meme.txt
 
 # ---- Compute: python + singularity containers --------------------------------
 # NOTE: containers live under /media/share/resource/container (NOT under $REF)
-export PY=/media/share/home/1610305236/.local/share/mamba/envs/Jupyter/bin/python
+export PY="${PY:-python3}"
 export SIF_BEDTOOLS=/media/share/resource/container/bedtools/bedtools-2.30.0.sif
 export SIF_MEME=/media/share/resource/container/meme/meme-5.4.1.sif
 export SIF_PYBIGWIG=/media/share/resource/container/pyBigWig/pyBigWig.sif

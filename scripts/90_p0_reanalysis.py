@@ -5,7 +5,7 @@ Modes
   p2  orientation-resolved classes and headline statistics
   p1  separation of TSS placement from activity measurement
   p3  window-spillover controls for RAMPAGE and GRO-cap
-  p4  age identifiability: mouse-primary estimate and permutation null
+  p4  mouse annotation detection versus matched position/strand permutation
 
 Outputs under results/review_p0/.
 """
@@ -158,12 +158,11 @@ def mode_p2():
         cgc = set(cgc.GENE_SYMBOL.astype(str))
         dp["pcg_name"] = dp["pcg_gid"].map(m.gene_name)
         dp["cgc"] = dp.pcg_name.isin(cgc).astype(int)
-        # age
-        age = pd.read_csv(os.path.join(
-            RES, "comparative", "E_transcript_age.tsv"), sep="\t",
-            index_col=0, low_memory=False)
-        dp["mouse"] = dp["lnc_gid"].map(age.mouse)
-        dp["age_level"] = dp["lnc_gid"].map(age.age_level)
+        # Explicit annotation detection metadata; no transcript birth age.
+        from age_downstream_revision import load_evidence, JOIN_FIELDS
+        evidence = load_evidence()
+        for field in JOIN_FIELDS:
+            dp[field] = dp.lnc_gid.map(evidence[field])
         dp.to_csv(safe_write_path(os.path.join(
             OUT, "P2_pair_table.tsv.gz")), sep="\t", index=False)
 
@@ -183,8 +182,10 @@ def mode_p2():
                 lnc_chrom=float(sub.l_chrom.mean()),
                 partner_chrom=float(sub.p_chrom.mean()),
                 cgc_frac=float(sub.cgc.mean()),
-                mouse_present=float(sub.mouse.mean()),
-                older_than_mouse=float((sub.age_level >= 2).mean())))
+                mouse_annotation_fraction=float(sub.mouse_detected.mean()),
+                rodent_annotation_fraction=float(sub.rodent_detected.mean()),
+                mouse_assessable_fraction=float(sub.mouse_assessable.mean()),
+                any_annotation_fraction=float((sub.evidence_level.fillna(0) > 0).mean())))
         T = pd.DataFrame(rows)
         T.to_csv(safe_write_path(os.path.join(
             OUT, "P2_pair_stats_by_orientation.tsv")), sep="\t", index=False)
@@ -197,7 +198,7 @@ def mode_p2():
                     "{:.3f} CGC {:.3f} mouse {:.3f}".format(
                         r.subset, r.n, r.median_spacing,
                         r.median_prom_overlap, r.lnc_cage, r.partner_cage,
-                        r.cgc_frac, r.mouse_present))
+                        r.cgc_frac, r.mouse_annotation_fraction))
         st.summary_md(os.path.join(
             RES, "step_summaries", "90_p0_p2.md"),
             "P0-2 orientation-resolved classes",
@@ -540,18 +541,10 @@ def _load_module(path, name):
 def mode_p4():
     with step("90_p0_p4") as st:
         os.makedirs(OUT, exist_ok=True)
-        cmp34 = _load_module(os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            "34_comparative.py"), "cmp34")
+        from pylib import age_evidence as ae
         CMP = os.path.join(WORKDIR, "data", "comparative")
-        db = __import__("pylib.chainlift", fromlist=["ChainDB"]).ChainDB(
-            cmp34.open_chain(os.path.join(
-                CMP, "chains", "hg38ToMm39.over.chain.gz")))
-        mouse = cmp34.load_tss(os.path.join(
-            CMP, "gtf", "Mus_musculus.GRCm39.116.gtf.gz"))
-        for c in mouse:
-            for s in ("+", "-"):
-                mouse[c][s] = np.array(sorted(mouse[c][s]))
+        db = ae.AgeChainDB(os.path.join(CMP, "chains/hg38ToMm39.over.chain.gz"))
+        mouse = ae.load_tss(os.path.join(CMP, "gtf/Mus_musculus.GRCm39.116.gtf.gz"))
 
         m = load_master()
         m = m[m.group == "lnc"].dropna(subset=["tss"]).copy()
@@ -574,31 +567,37 @@ def mode_p4():
             dens.loc[g.index] = hi - lo
         m["dens_bin"] = pd.qcut(dens, 10, labels=False, duplicates="drop").astype(int)
 
-        def match(chrom, pos, strand, win=1000):
-            lf = db.lift(str(chrom), int(pos) - 1, int(pos))
-            if lf is None:
-                return 0
-            qn = lf["chrom"]
-            qp = lf["start"]
-            qs = lf["strand"]
-            arr = mouse.get(qn.replace("chr", ""), {}).get(qs)
-            if arr is None or not len(arr):
-                return 0
-            j = np.searchsorted(arr, qp)
-            for k in (j - 1, j, j + 1):
-                if 0 <= k < len(arr) and abs(int(arr[k]) - qp) <= win:
-                    return 1
-            return 0
+        # Cache the small finite set of donor positions and both source
+        # strands. Mapping failures stay distinct from mapped nondetection.
+        from functools import lru_cache
 
-        obs = np.array([match(r.chrom, r.tss, r.strand)
-                        for r in m.itertuples()])
-        m["match_obs"] = obs
-        st.note("observed mouse match {:.1%}; table mouse presence {:.1%}"
-                .format(obs.mean(), m.mouse_obs.mean()))
+        @lru_cache(maxsize=None)
+        def match(chrom, pos, strand):
+            lf = ae.lift_point(db, str(chrom), int(pos) - 1)
+            if lf is None:
+                return 0, 0, 0, 0
+            qn, qp, orientation = lf
+            target = ae.target_strand(strand, orientation)
+            hits = ae.tss_matches(mouse, qn, qp, target)
+            return (1, int(bool(hits)),
+                    int(any(ae.biotype_kind(h["biotype"]) == "lncrna" for h in hits)),
+                    int(any(ae.biotype_kind(h["biotype"]) == "coding" for h in hits)))
+
+        obs = np.array([match(r.chrom, r.tss, r.strand) for r in m.itertuples()])
+        for i, col in enumerate(("mouse_mapped", "mouse_annotation_detected",
+                                 "mouse_lncrna_detected", "mouse_coding_detected")):
+            m[col] = obs[:, i]
+        if not np.array_equal(m.mouse_annotation_detected.values, m.mouse_obs.values):
+            raise AssertionError("P4 observations disagree with corrected 34E mouse detection")
+        st.note("observed mouse annotation detection {:.3%}; mapping {:.3%}; "
+                "all observations agree with corrected 34E".format(
+                    m.mouse_annotation_detected.mean(), m.mouse_mapped.mean()))
 
         rng = np.random.default_rng(42)
         nperm = 50
         null_rates = {c: [] for c in m.cls.unique()}
+        null_lncrna = {c: [] for c in m.cls.unique()}
+        null_mapped = {c: [] for c in m.cls.unique()}
         keys = list(m.groupby(["chrom", "dens_bin"]).groups.items())
         base_strand = m.strand.values.copy()
         base_tss = m.tss.values.copy()
@@ -610,30 +609,38 @@ def mode_p4():
             for (c, b), idx in keys:
                 pos_idx = m.index.get_indexer(pd.Index(idx))
                 perm_tss[pos_idx] = rng.permutation(base_tss[pos_idx])
-            rate = {}
-            for i in range(len(m)):
-                rate.setdefault(cls[i], []).append(
-                    match(chroms[i], perm_tss[i], base_strand[i]))
-            for c in rate:
-                null_rates[c].append(float(np.mean(rate[c])))
+            perm = np.array([match(chroms[i], perm_tss[i], base_strand[i])
+                             for i in range(len(m))])
+            for c in null_rates:
+                mask = cls == c
+                null_rates[c].append(float(perm[mask, 1].mean()))
+                null_lncrna[c].append(float(perm[mask, 2].mean()))
+                null_mapped[c].append(float(perm[mask, 0].mean()))
 
         rows = []
         for c in sorted(null_rates):
             nl = np.array(null_rates[c])
             g = m[m.cls == c]
             rows.append(dict(cls=c, n=len(g),
-                             observed=float(g.match_obs.mean()),
+                             observed=float(g.mouse_annotation_detected.mean()),
+                             observed_mapping=float(g.mouse_mapped.mean()),
+                             observed_lncrna=float(g.mouse_lncrna_detected.mean()),
+                             observed_coding=float(g.mouse_coding_detected.mean()),
+                             null_mapping_mean=float(np.mean(null_mapped[c])),
+                             null_lncrna_mean=float(np.mean(null_lncrna[c])),
+                             nperm=nperm,
+                             interpretation="mouse annotation detection; not transcript age",
                              null_mean=float(nl.mean()),
                              null_lo=float(np.percentile(nl, 2.5)),
                              null_hi=float(np.percentile(nl, 97.5)),
-                             excess=float(g.match_obs.mean() - nl.mean()),
-                             z=float((g.match_obs.mean() - nl.mean())
+                             excess=float(g.mouse_annotation_detected.mean() - nl.mean()),
+                             z=float((g.mouse_annotation_detected.mean() - nl.mean())
                                      / (nl.std() + 1e-9))))
         T = pd.DataFrame(rows)
         T.to_csv(safe_write_path(os.path.join(
             OUT, "P4_age_null.tsv")), sep="\t", index=False)
-        m[["cls", "chrom", "tss", "strand", "dens_bin", "mouse_obs",
-           "match_obs"]].to_csv(safe_write_path(os.path.join(
+        m[["cls", "chrom", "tss", "strand", "dens_bin", "mouse_mapped",
+           "mouse_annotation_detected", "mouse_lncrna_detected", "mouse_coding_detected"]].to_csv(safe_write_path(os.path.join(
                OUT, "P4_age_per_gene.tsv.gz")), sep="\t")
         for r in T.itertuples():
             st.note("{}: n={} obs={:.1%} null={:.1%} [{:.1%},{:.1%}] "
@@ -642,8 +649,13 @@ def mode_p4():
                         r.null_hi, r.excess, r.z))
         st.summary_md(os.path.join(
             RES, "step_summaries", "90_p0_p4.md"),
-            "P0-4 age identifiability",
-            df_to_md(T, ".4f"))
+            "P0-4 mouse annotation detection permutation",
+            "Source strand is transformed through chain orientation. Mapping failures "
+            "are distinct from mapped nondetection. The null permutes human TSS positions "
+            "within chromosome and PCG-density decile while retaining recipient source "
+            "strand. It preserves the pool of lncRNA TSS positions and does not test "
+            "transcript orthology or birth. Fifty permutations provide descriptive null "
+            "ranges, not calibrated extreme-tail significance.\n\n" + df_to_md(T, ".4f"))
 
 
 if __name__ == "__main__":

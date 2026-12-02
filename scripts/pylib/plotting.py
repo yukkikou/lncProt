@@ -8,7 +8,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-WORKDIR = "/media/share/workdir/1610305236/lncProt"
+from pylib.progress import WORKDIR
 FIGS = os.path.join(WORKDIR, "figures")
 
 # canonical class order + colors (colorblind-safe)

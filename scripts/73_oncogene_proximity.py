@@ -157,7 +157,8 @@ def main():
 
         # ---- 1. divergent partners -----------------------------------------
         div = lnc[lnc.cls == "divergent"].dropna(subset=["partner_pcg"])
-        partner = m.reindex(div.partner_pcg.astype(str))
+        # Match the unique-PCG background with unique partner genes.
+        partner = pcg.reindex(div.partner_pcg.astype(str).drop_duplicates())
         ok = partner.is_onc.notna()
         a = int(partner.is_onc[ok].sum())
         b = int(ok.sum() - a)

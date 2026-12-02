@@ -21,6 +21,15 @@ from pylib.progress import step, safe_write_path, df_to_md, WORKDIR
 
 TD = os.path.join(WORKDIR, "data", "tissue_disease")
 OUT = os.path.join(WORKDIR, "results", "tissue_disease", "tables")
+REVISION_ROOT = os.environ.get('LNCPROT_EXPRESSION_RESULTS')
+if REVISION_ROOT:
+    TD = os.path.join(REVISION_ROOT, 'data')
+    OUT = os.path.join(REVISION_ROOT, 'tables')
+    import pylib.progress as _progress
+    _progress.LOGS = os.path.join(REVISION_ROOT, 'logs')
+    _progress.LEDGER = os.path.join(_progress.LOGS, 'PROGRESS.md')
+    _progress.FAILDIR = os.path.join(_progress.LOGS, 'failures')
+    _progress.RESULTS = REVISION_ROOT
 MIN_N = 20
 EXPR = 1.0          # log2(TPM+1) >= 1  <=>  TPM >= 1
 CLASSES = ["divergent", "antisense", "intronic", "sense_overlapping",
@@ -30,7 +39,8 @@ CLASSES = ["divergent", "antisense", "intronic", "sense_overlapping",
 def main():
     with step("13c_gtex_tissue") as st:
         os.makedirs(OUT, exist_ok=True)
-        d = np.nan_to_num(np.load(os.path.join(TD, "toil_class_expr.npz"))["M"])
+        d = np.load(os.path.join(TD, "toil_class_expr.npz"))["M"]
+        assert np.isfinite(d).all() and d.min() >= 0, 'invalid corrected expression cache'
         genes = pd.read_csv(os.path.join(TD, "toil_genes.tsv"), sep="\t",
                             index_col=0)
         samp = pd.read_csv(os.path.join(TD, "toil_samples.tsv"), sep="\t")
@@ -74,7 +84,9 @@ def main():
 
         # ---- class-level GTEx tissue specificity (tau over tissue means)
         gcols = {t: gtex[gtex.tissue == t].index.values for t in tissues}
-        mean_by_t = np.vstack([d[:, c].mean(axis=1) for t, c in gcols.items()])
+        # Tau requires arithmetic TPM tissue means, not averages of log values.
+        mean_by_t = np.vstack([(np.exp2(d[:, c].astype(np.float64)) - 1).mean(axis=1)
+                               for t, c in gcols.items()])
         mx = mean_by_t.max(axis=0)
         expressed = mx >= 1.0          # max tissue mean TPM >= 1
         tau = np.full(len(gi), np.nan)
@@ -82,12 +94,17 @@ def main():
                           / (len(tissues) - 1))
         spec = gi[["symbol", "cls"]].copy()
         spec["tau_gtex"] = tau
+        spec['max_tissue_mean'] = mx  # TPM, used by expression matching
+        spec['mean_tissue_tpm'] = mean_by_t.mean(axis=0)
+        spec['n_tissues_expressed'] = (mean_by_t >= 1).sum(axis=0)
         spec_rows = []
         for c in CLASSES + ["PCG"]:
             idx = pcg_idx if c == "PCG" else cls_idx[c]
             v = tau[idx]
-            spec_rows.append(dict(cls=c, n=int(idx.sum()), tau_mean=float(v.mean()),
-                                  tau_median=float(np.median(v))))
+            finite = v[np.isfinite(v)]
+            spec_rows.append(dict(cls=c, n=int(idx.sum()), n_tau=len(finite),
+                                  tau_mean=float(finite.mean()) if len(finite) else np.nan,
+                                  tau_median=float(np.median(finite)) if len(finite) else np.nan))
         t3 = pd.DataFrame(spec_rows)
         t3.to_csv(safe_write_path(os.path.join(OUT, "gtex_class_specificity.tsv")),
                   sep="\t", index=False)
@@ -105,7 +122,7 @@ def main():
                                  if t2 != t], axis=0)
             fc = here - elsewhere
             lnc_mask = lnc_all
-            order = np.argsort(-fc * lnc_mask)[:5]
+            order = np.flatnonzero(lnc_mask)[np.argsort(-fc[lnc_mask])[:5]]
             for i in order:
                 tops.append(dict(tissue=t, symbol=gi.symbol.iloc[i],
                                  cls=gi.cls.iloc[i], tss_in_ltr=int(ltr_idx[i]),
@@ -118,7 +135,8 @@ def main():
                 + df_to_md(t1.head(40), ".3f", max_rows=40)
                 + "\n\n## GTEx tissue specificity (tau) by class\n\n"
                 + df_to_md(t3, ".3f"))
-        st.summary_md("results/tissue_disease/step_summaries/13c_gtex_tissue.md",
+        st.summary_md(os.path.join(REVISION_ROOT, 'step_summaries', '13c_gtex_tissue.md')
+                      if REVISION_ROOT else "results/tissue_disease/step_summaries/13c_gtex_tissue.md",
                       "13c GTEx tissue dimension", body)
 
 

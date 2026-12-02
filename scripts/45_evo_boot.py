@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """45_evo_boot.py — final rigor checks for the evolutionary layer.
 
-1. Chromosome-block bootstrap (1,000 resamples) for age~phyloP,
+1. Chromosome-block bootstrap (1,000 resamples) for
    divergent promoter−body difference, intergenic patch fraction and
    cross-species mouse breadth correlation.
 2. Patch-threshold sensitivity (phyloP 1.3/2.0; phastCons 0.3/0.5/0.7).
@@ -89,24 +89,16 @@ def main():
         ph = pd.read_csv(os.path.join(RES, "phylop", "phylop_per_gene.tsv"),
                          sep="\t", index_col=0, low_memory=False)[
             ["phylop_mean"]]
-        age = pd.read_csv(os.path.join(RES, "comparative",
-                                       "E_transcript_age.tsv"), sep="\t",
-                          index_col=0)[["age_level"]]
         seq = pd.read_csv(os.path.join(RES, "seq_features.tsv"), sep="\t",
                           index_col=0, low_memory=False)[["gc"]]
-        d = meta[["chrom", "cls", "group"]].join(raw).join(ph).join(age) \
+        d = meta[["chrom", "cls", "group"]].join(raw).join(ph) \
             .join(seq)
         d["cls"] = np.where(d.group == "pcg", "PCG", d.cls)
         d["prom_minus_body_phylop"] = d.prom_phylop - d.body_phylop
 
         # ---- 1. chromosome-block bootstrap ---------------------------
-        def rho_age(sub):
-            s = sub[(sub.group == "lnc") &
-                    sub.age_level.notna() & sub.phylop_mean.notna()]
-            if len(s) < 50:
-                return np.nan
-            return spearmanr(s.age_level, s.phylop_mean).statistic
-
+        # Transcript-age bootstrap retired in v46. Positional annotation
+        # detection cannot estimate transcript birth time.
         def div_body(sub):
             a = sub.loc[sub.cls == "divergent",
                         "prom_minus_body_phylop"].dropna()
@@ -132,8 +124,7 @@ def main():
         mp["group"] = np.where(mp.cls.isin(CLASSES), "lnc", "pcg")
         # map file cls is human class; PCG rows not in map (only lnc); skip
         d2 = d  # mouse breadth not available for PCG in map_mouse (lnc only)
-        stats = {"rho_age_phylop": rho_age,
-                 "divergent_prom_minus_body": div_body,
+        stats = {"divergent_prom_minus_body": div_body,
                  "intergenic_patch_frac_diff": inter_patch}
         B = bootstrap(d, "chrom", stats, n_boot=1000)
         B.to_csv(safe_write_path(os.path.join(OUT, "bootstrap.tsv")),
@@ -287,4 +278,8 @@ def matched_perm(df, met, cls, rng, n_perm):
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(os.path.join(OUT, "step_summaries"), exist_ok=True)
-    main()
+    if "--evidence-only" in sys.argv:
+        from age_downstream_revision import retire_bootstrap
+        retire_bootstrap()
+    else:
+        main()

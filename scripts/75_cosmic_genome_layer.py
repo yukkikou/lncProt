@@ -145,7 +145,8 @@ def main():
                              statistic=stat, pval=p, n=n, note=note))
 
         div = lnc[lnc.cls == "divergent"].dropna(subset=["partner_pcg"])
-        part = pcg.reindex(div.partner_pcg.astype(str))
+        # The Fisher universe contains unique coding genes, not lncRNA pairs.
+        part = pcg.reindex(div.partner_pcg.astype(str).drop_duplicates())
         ok = part.cgc.notna()
         for col, lab in (("cgc", "CGC"), ("cgc_onc", "oncogene"),
                          ("cgc_tsg", "tumour suppressor")):

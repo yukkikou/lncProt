@@ -2,8 +2,8 @@
 """34_comparative.py — comparative-genome analyses (Sun et al. inspiration).
 
 Modes:
-  E  Per-lncRNA transcript age by orthologous TSS presence in macaque /
-     mouse / rat (chain liftover + target GTF transcript TSS within 1 kb).
+  E  Annotation-supported TSS detection in macaque / mouse / rat.
+     Correct source-strand transformation; no transcript orthology assertion.
   G  Human-vs-macaque promoter substitution rate from chain-aligned blocks
      (whole promoter and TSS +/-50 core), by birth class.
 Outputs -> results/comparative/*.tsv + step summaries.
@@ -30,12 +30,8 @@ CLASSES = ["divergent", "antisense", "intronic", "sense_overlapping",
            "intergenic"]
 HUMAN_FA = ("/media/share/resource/reference/homo_sapiens/GRCh38/"
             "genome/GRCh38.CHR.fa")
-SPECIES = [("macaque", 1, "chains/hg38ToRheMac10.over.chain.gz",
-            "gtf/Macaca_mulatta.Mmul_10.116.gtf.gz"),
-           ("mouse", 2, "chains/hg38ToMm39.over.chain.gz",
-            "gtf/Mus_musculus.GRCm39.116.gtf.gz"),
-           ("rat", 3, "chains/hg38ToRn7.over.chain.gz",
-            "gtf/Rattus_norvegicus.mRatBN7.2.110.gtf.gz")]
+from pylib import age_evidence as ae
+SPECIES = ae.SPECIES
 RC = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 
 
@@ -133,85 +129,53 @@ def mode_e():
     with step("34_cmp_E") as st:
         meta = pd.read_csv(os.path.join(RES, "gene_master_table.tsv"),
                            sep="\t", index_col=0, low_memory=False)
-        res = pd.DataFrame(index=meta.index)
-        for sp, level, chain_rel, gtf_rel in SPECIES:
-            cpath = os.path.join(CMP, chain_rel)
-            gpath = os.path.join(CMP, gtf_rel)
-            if not (os.path.exists(cpath) and os.path.exists(gpath)):
-                st.note("{} missing; skipped".format(sp))
-                continue
-            db = ChainDB(open_chain(cpath))
-            tss_db = load_tss(gpath)
-            vals = []
-            for chrom, tss, strand in zip(meta.chrom, meta.tss,
-                                          meta.strand):
-                hit = False
-                if pd.notna(tss) and pd.notna(chrom):
-                    pt = int(tss) - 1
-                    lf = lift_point(db, str(chrom), pt)
+        results = {"same_strand": pd.DataFrame(index=meta.index),
+                   "either_strand": pd.DataFrame(index=meta.index)}
+        for sp, _, chain_rel, gtf_rel in SPECIES:
+            # Missing inputs are failures, never evidence of human specificity.
+            db = ae.AgeChainDB(os.path.join(CMP, chain_rel))
+            tss_db = ae.load_tss(os.path.join(CMP, gtf_rel))
+            records = {method: [] for method in results}
+            for chrom, tss, strand in zip(meta.chrom, meta.tss, meta.strand):
+                valid = (pd.notna(chrom) and pd.notna(tss) and tss >= 1
+                         and strand in ("+", "-"))
+                lf = ae.lift_point(db, str(chrom), int(tss) - 1) if valid else None
+                for method in results:
+                    r = ae.empty_record("mapping_failed" if valid else "invalid_source")
                     if lf is not None:
-                        qname, qpos, qstrand = lf
-                        tstrand = "+" if qstrand == "+" else "-"
-                        hit = present(tss_db, qname, qpos, tstrand, either=False)
-                vals.append(int(hit))
-            res[sp] = vals
-            st.note("{}: present={}/{} ({:.1%})".format(
-                sp, int(np.sum(vals)), len(vals),
-                np.mean(vals)))
-        levels = [c for c in ["macaque", "mouse", "rat"] if c in res.columns]
-        res["age_level"] = 0
-        for c in levels:
-            res["age_level"] = np.maximum(res["age_level"],
-                                          res[c] * dict(
-                                              (s[0], s[1]) for s in SPECIES)[c])
-        lab = {0: "human_specific", 1: "primate", 2: "mammalian",
-               3: "eutherian"}
-        res["age_class"] = res["age_level"].map(lab)
-        res.to_csv(safe_write_path(os.path.join(
-            OUT, "E_transcript_age.tsv")), sep="\t")
-        m = meta[["cls", "group"]].join(res)
-        rows = []
-        for c in ["human_specific", "primate", "mammalian", "eutherian"]:
-            rows.append(dict(age_class=c, n_lnc=int(
-                ((m.group == "lnc") & (m.age_class == c)).sum()),
-                frac_lnc=float(((m.group == "lnc") &
-                                (m.age_class == c)).sum()
-                               / max((m.group == "lnc").sum(), 1)),
-                n_PCG=int(((m.group == "pcg") & (m.age_class == c)).sum()),
-                frac_PCG=float(((m.group == "pcg") &
-                                (m.age_class == c)).sum()
-                               / max((m.group == "pcg").sum(), 1))))
-        A = pd.DataFrame(rows)
-        # class x age
-        tab = pd.crosstab(m[m.group == "lnc"].cls,
-                          m[m.group == "lnc"].age_class)
-        tab.to_csv(safe_write_path(os.path.join(
-            OUT, "E_class_x_age.tsv")), sep="\t")
-        from scipy.stats import chi2_contingency
-        chi2, pchi, _, _ = chi2_contingency(tab.values)
-        ph = pd.read_csv(os.path.join(RES, "phylop", "phylop_per_gene.tsv"),
-                         sep="\t", index_col=0, low_memory=False)[
-            ["phylop_mean"]]
-        mm = m.join(ph)
-        r, pr = spearmanr(mm.age_level, mm.phylop_mean, nan_policy="omit")
-        te = pd.read_csv(os.path.join(RES, "te_promoter_stats.tsv"),
-                         sep="\t", index_col=0, low_memory=False)[
-            ["tss_in_ltr"]]
-        mm = mm.join(te)
-        ig = mm[(mm.cls == "intergenic") & mm.tss_in_ltr.notna()]
-        a = ig.loc[ig.tss_in_ltr == 1, "age_level"]
-        b = ig.loc[ig.tss_in_ltr != 1, "age_level"]
-        dlt, pl = mwu(a.values, b.values)
-        st.note("E age: class x age chi2 p={:.1e}; age~phyloP rho={:.3f}; "
-                "intergenic LTR-vs-nonLTR age d={:.3f} p={:.1e}".format(
-                    pchi, r, dlt, pl))
+                        qname, qpos, orientation = lf
+                        ts = ae.target_strand(strand, orientation)
+                        r.update(mapped=1, target_chrom=qname, target_start0=qpos,
+                                 target_end0=qpos + 1, target_strand=ts,
+                                 chain_orientation=orientation)
+                        hits = ae.tss_matches(tss_db, qname, qpos, ts,
+                                              either=method == "either_strand")
+                        ae.annotate_record(r, hits)
+                    records[method].append(r)
+            for method, res in results.items():
+                ae.add_species(res, sp, records[method])
+                st.note("{} {}: detected={}/{} mapped={}".format(
+                    method, sp, int(res[sp].sum()), len(res),
+                    int(res[sp + "_mapped"].sum())))
+            del db, tss_db
+        for method, res in results.items():
+            ae.classify_evidence(res)
+            suffix = "" if method == "same_strand" else "_either"
+            res.to_csv(safe_write_path(os.path.join(
+                OUT, "E_transcript_age" + suffix + ".tsv")), sep="\t")
+            tab = ae.class_table(meta, res)
+            tab.to_csv(safe_write_path(os.path.join(
+                OUT, "E_class_x_age" + suffix + ".tsv")), sep="\t")
         st.summary_md("results/comparative/step_summaries/34_e.md",
-                      "34E transcript age by orthologous TSS",
-                      "## Lnc vs PCG age distribution\n\n"
-                      + df_to_md(A, ".3f")
-                      + "\n\n## Class x age (lnc)\n\n"
-                      + df_to_md(tab.reset_index(), "d")
-                      + "\n\nage~phyloP rho={:.3f}, P={:.2e}".format(r, pr))
+                      "34E annotation-supported TSS detection",
+                      "Same-strand source orientation is transformed through the chain. "
+                      "Target TSSs and lifted points are 0-based; the window is inclusive "
+                      "+/-1 kb. Matches retain gene/transcript IDs and gene biotypes. "
+                      "Mouse and rat provide equivalent human-rodent evidence. "
+                      "These are annotation matches, not identity-aware orthology or birth ages. "
+                      "Mapping failure is distinct from mapped nondetection. Legacy age_level "
+                      "and age_class columns alias evidence_level and evidence_class.\n\n"
+                      + df_to_md(ae.class_table(meta, results["same_strand"]).reset_index(), "d"))
 
 
 # ------------------------------------------------------------------ mode G --
